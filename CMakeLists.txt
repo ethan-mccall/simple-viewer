@@ -120,8 +120,8 @@ set(CPACK_PACKAGE_VENDOR "Ethan McCall")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Lightweight image viewer")
 set(CPACK_PACKAGE_DESCRIPTION "Simple Viewer is a fast and lightweight image viewer with support for crop, basic transforms, folder navigation, and common image formats.")
 
-set(CPACK_PACKAGE_VERSION "1.0")
-set(CPACK_PACKAGE_VERSION_MAJOR "0")
+set(CPACK_PACKAGE_VERSION "1.1")
+set(CPACK_PACKAGE_VERSION_MAJOR "1")
 set(CPACK_PACKAGE_VERSION_MINOR "1")
 set(CPACK_PACKAGE_VERSION_PATCH "0")
 

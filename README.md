@@ -1,4 +1,4 @@
-# Simple Viewer (v1.0)
+# Simple Viewer (v1.1)
 
 **A lightweight, modern, and distraction-free image viewer with super easy crop, and other edit features.**
 
@@ -40,7 +40,7 @@ sudo dpkg -i simple-viewer_*.deb
 sudo apt install -f
 
 # Update
-wget https://github.com/ethan-mccall/simple-viewer/releases/latest/download/simple-viewer_1.0_amd64.deb
+wget https://github.com/ethan-mccall/simple-viewer/releases/latest/download/simple-viewer_1.1_amd64.deb
 sudo dpkg -i simple-viewer_*.deb
 sudo apt install -f
 

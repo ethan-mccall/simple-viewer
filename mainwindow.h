@@ -26,6 +26,7 @@
 #include <QMap>
 #include <QHash>
 #include <QRectF>
+#include <QRect>
 #include <QWidget>
 #include <QPushButton>
 #include <QHBoxLayout>
@@ -33,6 +34,8 @@
 #include <QMenu>
 #include <QMovie>
 #include <QLabel>
+
+class QTimer;
 
 class MainWindow : public QMainWindow
 {
@@ -115,6 +118,9 @@ private:
 
     QSize m_lastAutoResizeViewSize;
 
+    QTimer *autoFitTimer = nullptr;
+    QSize m_lastFittedViewSize;
+
     QGraphicsRectItem *cropRectItem = nullptr;
     QRubberBand *rubberBand = nullptr;
     QPoint cropRubberStart;
@@ -147,6 +153,10 @@ private:
     QWidget *cropPanel = nullptr;
     QPushButton *cancelButton = nullptr;
     QPushButton *cropButton = nullptr;
+    QPushButton *constrainCropButton = nullptr;
+
+    bool constrainCropToImage = true;
+    QAction *constrainCropAction = nullptr;
 
     QGraphicsPixmapItem* pixmapItem() const;
     void updateSceneRectAroundItem(QGraphicsPixmapItem *item);
@@ -170,6 +180,13 @@ private:
     QRectF computeFittedCropRect(QGraphicsPixmapItem* item, qreal aspect) const;
     QRect computeConstrainedRubberRect(const QPoint& start, const QPoint& current, qreal aspect) const;
     void startCropWithRatio(qreal aspect);
+
+    void scheduleAutoFit();
+    QRectF imageSceneRect() const;
+    QRect imageViewportRect() const;
+    QRectF constrainMovedCropRect(const QRectF &rect) const;
+    QRectF constrainResizedCropRect(const QRectF &orig, Handle h, const QRectF &proposed) const;
+    void applyCropConstraintToCurrent();
 
     void setBackgroundColor(Background bg);
 

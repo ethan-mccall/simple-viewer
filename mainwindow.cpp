@@ -33,6 +33,7 @@
 #include <QWheelEvent>
 #include <QFileInfo>
 #include <QTimer>
+#include <QSignalBlocker>
 #include <QResizeEvent>
 #include <QEvent>
 #include <QKeyEvent>
@@ -83,6 +84,7 @@ MainWindow::MainWindow(const QString &fileToOpen, QWidget *parent)
     view->setTransformationAnchor(QGraphicsView::NoAnchor);
     view->setResizeAnchor(QGraphicsView::AnchorUnderMouse);
     view->setDragMode(QGraphicsView::NoDrag);
+    view->setViewportUpdateMode(QGraphicsView::FullViewportUpdate);
 
     setCentralWidget(view);
     setAcceptDrops(true);
@@ -178,6 +180,8 @@ MainWindow::MainWindow(const QString &fileToOpen, QWidget *parent)
     connect(fullscreenButton, &QPushButton::clicked, this, &MainWindow::toggleFullScreen);
 
     view->viewport()->installEventFilter(this);
+    view->setAcceptDrops(true);
+    view->viewport()->setAcceptDrops(true);
 
     setBackgroundColor(Background::Grey);
 
@@ -212,11 +216,8 @@ MainWindow::MainWindow(const QString &fileToOpen, QWidget *parent)
     addAction(autoResizeAction);
 
     connect(autoResizeAction, &QAction::toggled, this, [this](bool checked) {
-        if (checked) {
-            Qt::WindowStates st = windowState();
-            if (st & (Qt::WindowMaximized | Qt::WindowFullScreen)) {
-                fitImageToWindow();
-            }
+        if (checked && pixmapItem()) {
+            fitImageToWindow();
         }
     });
 
@@ -283,16 +284,41 @@ MainWindow::MainWindow(const QString &fileToOpen, QWidget *parent)
     addAction(animationToggleAction);
 
     rotateLeftAction = new QAction("Rotate Left", this);
-    rotateLeftAction->setShortcut(Qt::CTRL | Qt::Key_BracketLeft);
+    rotateLeftAction->setShortcuts({
+        QKeySequence(Qt::CTRL | Qt::Key_Left),
+        QKeySequence(Qt::CTRL | Qt::Key_BracketLeft)
+    });
     rotateLeftAction->setIcon(QIcon::fromTheme("object-rotate-left"));
     connect(rotateLeftAction, &QAction::triggered, this, &MainWindow::rotateLeft);
     addAction(rotateLeftAction);
 
     rotateRightAction = new QAction("Rotate Right", this);
-    rotateRightAction->setShortcut(Qt::CTRL | Qt::Key_BracketRight);
+    rotateRightAction->setShortcuts({
+        QKeySequence(Qt::CTRL | Qt::Key_Right),
+        QKeySequence(Qt::CTRL | Qt::Key_BracketRight)
+    });
     rotateRightAction->setIcon(QIcon::fromTheme("object-rotate-right"));
     connect(rotateRightAction, &QAction::triggered, this, &MainWindow::rotateRight);
     addAction(rotateRightAction);
+
+    constrainCropAction = new QAction("Keep Crop Inside Image", this);
+    constrainCropAction->setCheckable(true);
+    constrainCropAction->setChecked(true);
+    constrainCropAction->setToolTip("Prevent the crop rectangle from extending outside the image");
+    connect(constrainCropAction, &QAction::toggled, this, [this](bool on) {
+        constrainCropToImage = on;
+        if (constrainCropButton) {
+            const QSignalBlocker blocker(constrainCropButton);
+            constrainCropButton->setChecked(on);
+            constrainCropButton->setToolTip(on
+                ? "Crop is limited to the image (click to allow outside)"
+                : "Crop can extend outside the image (click to keep inside)");
+        }
+        if (on) {
+            applyCropConstraintToCurrent();
+        }
+    });
+    addAction(constrainCropAction);
 
     mirrorAction = new QAction("Mirror", this);
     mirrorAction->setShortcut(Qt::CTRL | Qt::Key_H);
@@ -373,6 +399,7 @@ void MainWindow::loadImage(const QString &filePath)
 
     QImageReader reader(filePath);
     reader.setAllocationLimit(0);
+    reader.setAutoTransform(true);
 
     bool useMovie = reader.supportsAnimation();
     if (useMovie) {
@@ -504,6 +531,10 @@ void MainWindow::fitImageToWindow()
 
     updateSceneRectAroundItem(item);
 
+    if (view && view->viewport()) {
+        m_lastFittedViewSize = view->viewport()->size();
+    }
+
     if (cropPanel && cropPanel->isVisible()) {
         updateCropPanelPosition();
     }
@@ -592,6 +623,9 @@ void MainWindow::mouseMoveEvent(QMouseEvent *event)
         QPoint local = viewportLocalPos(event);
         QPointF currScene = view->mapToScene(local);
         QRectF newR = computeResizedRect(originalRect, activeHandle, currScene);
+        if (constrainCropToImage) {
+            newR = constrainResizedCropRect(originalRect, activeHandle, newR);
+        }
         cropRectItem->setRect(newR);
         updateResizeHandles();
     } else if (isMovingRect && cropRectItem) {
@@ -599,15 +633,28 @@ void MainWindow::mouseMoveEvent(QMouseEvent *event)
         QPointF currScene = view->mapToScene(local);
         QPointF delta = currScene - dragStartPos;
         QRectF newR = originalRect.translated(delta);
+        if (constrainCropToImage) {
+            newR = constrainMovedCropRect(newR);
+        }
         cropRectItem->setRect(newR);
         updateResizeHandles();
     } else if (cropping && rubberBand) {
+        QPoint start = cropRubberStart;
         QPoint currWidget = viewportLocalPos(event);
+        if (constrainCropToImage) {
+            const QRect imgVp = imageViewportRect();
+            if (imgVp.isValid() && !imgVp.isEmpty()) {
+                start = QPoint(qBound(imgVp.left(), start.x(), imgVp.right()),
+                               qBound(imgVp.top(), start.y(), imgVp.bottom()));
+                currWidget = QPoint(qBound(imgVp.left(), currWidget.x(), imgVp.right()),
+                                    qBound(imgVp.top(), currWidget.y(), imgVp.bottom()));
+            }
+        }
         QRect wr;
         if (cropAspectRatio > 0.0) {
-            wr = computeConstrainedRubberRect(cropRubberStart, currWidget, cropAspectRatio);
+            wr = computeConstrainedRubberRect(start, currWidget, cropAspectRatio);
         } else {
-            wr = QRect(cropRubberStart, currWidget);
+            wr = QRect(start, currWidget);
         }
         rubberBand->setGeometry(wr.normalized());
     }
@@ -671,9 +718,13 @@ void MainWindow::mouseReleaseEvent(QMouseEvent *event)
                 QPointF sceneTopLeft = view->mapToScene(bandGeom.topLeft());
                 QPointF sceneBottomRight = view->mapToScene(bandGeom.bottomRight());
                 QRectF sceneRect(sceneTopLeft, sceneBottomRight);
+                sceneRect = sceneRect.normalized();
+                if (constrainCropToImage) {
+                    sceneRect = constrainMovedCropRect(sceneRect);
+                }
 
                 cropRectItem = new QGraphicsRectItem();
-                cropRectItem->setRect(sceneRect.normalized());
+                cropRectItem->setRect(sceneRect);
                 QPen solidPen(QColor(100, 150, 255), 1.0);
                 solidPen.setStyle(Qt::SolidLine);
                 solidPen.setCosmetic(true);
@@ -714,39 +765,8 @@ void MainWindow::resizeEvent(QResizeEvent *event)
     if (pendingInitialFit && view->viewport()->width() > 50) {
         pendingInitialFit = false;
         fitImageToWindow();
-    } else if (pendingAutoFit && autoResizeAction && autoResizeAction->isChecked()) {
-        pendingAutoFit = false;
-        bool wasExiting = m_exitingFullMode;
-        m_exitingFullMode = false;
-        if (view && view->viewport() && (windowState() & (Qt::WindowMaximized | Qt::WindowFullScreen))) {
-            m_lastFullViewSize = view->viewport()->size();
-        } else if (wasExiting) {
-            m_lastFullViewSize = QSize();
-        }
-        fitImageToWindow();
-    } else if (autoResizeAction && autoResizeAction->isChecked() &&
-               ((windowState() & (Qt::WindowMaximized | Qt::WindowFullScreen)) || m_exitingFullMode)) {
-
-        pendingAutoFit = false;
-        bool wasExiting = m_exitingFullMode;
-        m_exitingFullMode = false;
-        if (view && view->viewport() && (windowState() & (Qt::WindowMaximized | Qt::WindowFullScreen))) {
-            m_lastFullViewSize = view->viewport()->size();
-        } else if (wasExiting) {
-            m_lastFullViewSize = QSize();
-        }
-        fitImageToWindow();
-    } else if (autoResizeAction && autoResizeAction->isChecked() && !m_lastAutoResizeViewSize.isEmpty()) {
-        int dw = qAbs(newViewSize.width() - m_lastAutoResizeViewSize.width());
-        int dh = qAbs(newViewSize.height() - m_lastAutoResizeViewSize.height());
-
-        if (dw > 48 || dh > 48 ||
-            (m_lastAutoResizeViewSize.width() > 0 && dw > m_lastAutoResizeViewSize.width() / 6) ||
-            (m_lastAutoResizeViewSize.height() > 0 && dh > m_lastAutoResizeViewSize.height() / 6)) {
-            fitImageToWindow();
-        } else {
-            updateSceneRectAroundItem(pixmapItem());
-        }
+    } else if (autoResizeAction && autoResizeAction->isChecked() && pixmapItem()) {
+        scheduleAutoFit();
     } else {
         updateSceneRectAroundItem(pixmapItem());
     }
@@ -767,6 +787,18 @@ void MainWindow::resizeEvent(QResizeEvent *event)
 bool MainWindow::eventFilter(QObject *obj, QEvent *event)
 {
     if (obj == view->viewport()) {
+        if (event->type() == QEvent::Resize) {
+            if (pendingInitialFit && view->viewport()->width() > 50) {
+                pendingInitialFit = false;
+                fitImageToWindow();
+            } else if (autoResizeAction && autoResizeAction->isChecked() && pixmapItem()) {
+                scheduleAutoFit();
+            }
+            if (cropPanel && cropPanel->isVisible()) {
+                updateCropPanelPosition();
+            }
+            positionFloatingButtons();
+        }
         if (event->type() == QEvent::Wheel) {
             QWheelEvent *wheel = static_cast<QWheelEvent *>(event);
             wheelEvent(wheel);
@@ -791,11 +823,30 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
 
             return true;
         }
-
         if (event->type() == QEvent::KeyPress) {
             QKeyEvent *keyEv = static_cast<QKeyEvent *>(event);
             keyPressEvent(keyEv);
             return true;
+        }
+        if (event->type() == QEvent::DragEnter) {
+            QDragEnterEvent *de = static_cast<QDragEnterEvent *>(event);
+            if (de->mimeData()->hasUrls()) {
+                de->acceptProposedAction();
+                return true;
+            }
+        } else if (event->type() == QEvent::DragMove) {
+            QDragMoveEvent *dm = static_cast<QDragMoveEvent *>(event);
+            if (dm->mimeData()->hasUrls()) {
+                dm->acceptProposedAction();
+                return true;
+            }
+        } else if (event->type() == QEvent::Drop) {
+            QDropEvent *de = static_cast<QDropEvent *>(event);
+            if (de->mimeData()->hasUrls()) {
+                loadImage(de->mimeData()->urls().first().toLocalFile());
+                de->acceptProposedAction();
+                return true;
+            }
         }
     }
 
@@ -848,6 +899,19 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
         }
     }
 
+    if (event->modifiers() & Qt::ControlModifier) {
+        if (event->key() == Qt::Key_Left) {
+            rotateLeft();
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Right) {
+            rotateRight();
+            event->accept();
+            return;
+        }
+    }
+
     QMainWindow::keyPressEvent(event);
 }
 
@@ -869,31 +933,10 @@ void MainWindow::changeEvent(QEvent *event)
                 m_exitingFullMode = true;
             }
 
-            QTimer::singleShot(0, this, [this]() {
-                if (pendingAutoFit && autoResizeAction && autoResizeAction->isChecked()) {
-                    QSize curV = (view && view->viewport()) ? view->viewport()->size() : QSize();
-                    bool stillOnFullSize = !m_lastFullViewSize.isEmpty() && (curV == m_lastFullViewSize);
-                    if (m_exitingFullMode && stillOnFullSize) {
-                        QTimer::singleShot(16, this, [this]() {
-                            if (pendingAutoFit && autoResizeAction && autoResizeAction->isChecked()) {
-                                pendingAutoFit = false;
-                                bool wasExiting = m_exitingFullMode;
-                                m_exitingFullMode = false;
-                                if (wasExiting) {
-                                    m_lastFullViewSize = QSize();
-                                }
-                                fitImageToWindow();
-                            }
-                        });
-                        return;
-                    }
-                    pendingAutoFit = false;
-                    bool wasExiting = m_exitingFullMode;
-                    m_exitingFullMode = false;
-                    if (wasExiting) {
-                        m_lastFullViewSize = QSize();
-                    }
-                    fitImageToWindow();
+            scheduleAutoFit();
+            QTimer::singleShot(32, this, [this]() {
+                if (autoResizeAction && autoResizeAction->isChecked() && pixmapItem()) {
+                    scheduleAutoFit();
                 }
             });
         }
@@ -1368,6 +1411,262 @@ void MainWindow::startCropWithRatio(qreal aspect)
     showCropPanel();
 }
 
+void MainWindow::scheduleAutoFit()
+{
+    if (!autoResizeAction || !autoResizeAction->isChecked() || !pixmapItem()) {
+        return;
+    }
+
+    if (!autoFitTimer) {
+        autoFitTimer = new QTimer(this);
+        autoFitTimer->setSingleShot(true);
+        connect(autoFitTimer, &QTimer::timeout, this, [this]() {
+            if (!autoResizeAction || !autoResizeAction->isChecked() || !pixmapItem()) {
+                pendingAutoFit = false;
+                return;
+            }
+            pendingAutoFit = false;
+            m_exitingFullMode = false;
+            if (view && view->viewport() && (windowState() & (Qt::WindowMaximized | Qt::WindowFullScreen))) {
+                m_lastFullViewSize = view->viewport()->size();
+            }
+            fitImageToWindow();
+        });
+    }
+
+    pendingAutoFit = true;
+    autoFitTimer->start(0);
+}
+
+QRectF MainWindow::imageSceneRect() const
+{
+    QGraphicsPixmapItem *item = pixmapItem();
+    if (!item) {
+        return {};
+    }
+    return item->sceneBoundingRect();
+}
+
+QRect MainWindow::imageViewportRect() const
+{
+    const QRectF sr = imageSceneRect();
+    if (!sr.isValid()) {
+        return {};
+    }
+    return view->mapFromScene(sr).boundingRect();
+}
+
+QRectF MainWindow::constrainMovedCropRect(const QRectF &rect) const
+{
+    const QRectF bounds = imageSceneRect();
+    if (!bounds.isValid()) {
+        return rect;
+    }
+
+    QRectF r = rect.normalized();
+    const qreal w = r.width();
+    const qreal h = r.height();
+
+    if (w >= bounds.width()) {
+        r.setLeft(bounds.left());
+        r.setWidth(bounds.width());
+    } else if (r.left() < bounds.left()) {
+        r.moveLeft(bounds.left());
+    } else if (r.right() > bounds.right()) {
+        r.moveRight(bounds.right());
+    }
+
+    if (h >= bounds.height()) {
+        r.setTop(bounds.top());
+        r.setHeight(bounds.height());
+    } else if (r.top() < bounds.top()) {
+        r.moveTop(bounds.top());
+    } else if (r.bottom() > bounds.bottom()) {
+        r.moveBottom(bounds.bottom());
+    }
+
+    return r;
+}
+
+QRectF MainWindow::constrainResizedCropRect(const QRectF &orig, Handle h, const QRectF &proposed) const
+{
+    const QRectF bounds = imageSceneRect();
+    if (!bounds.isValid()) {
+        return proposed;
+    }
+
+    QRectF r = proposed.normalized();
+    const qreal minSz = 5.0;
+    const qreal ar = cropAspectRatio;
+
+    auto clampFree = [&](QRectF x) {
+        x.setLeft(qBound(bounds.left(), x.left(), bounds.right() - minSz));
+        x.setTop(qBound(bounds.top(), x.top(), bounds.bottom() - minSz));
+        x.setRight(qBound(bounds.left() + minSz, x.right(), bounds.right()));
+        x.setBottom(qBound(bounds.top() + minSz, x.bottom(), bounds.bottom()));
+        if (x.right() > bounds.right()) {
+            x.moveRight(bounds.right());
+        }
+        if (x.bottom() > bounds.bottom()) {
+            x.moveBottom(bounds.bottom());
+        }
+        if (x.left() < bounds.left()) {
+            x.moveLeft(bounds.left());
+        }
+        if (x.top() < bounds.top()) {
+            x.moveTop(bounds.top());
+        }
+        if (x.width() > bounds.width()) {
+            x.setLeft(bounds.left());
+            x.setWidth(bounds.width());
+        }
+        if (x.height() > bounds.height()) {
+            x.setTop(bounds.top());
+            x.setHeight(bounds.height());
+        }
+        return x;
+    };
+
+    if (ar <= 0.0) {
+        return clampFree(r);
+    }
+
+    QPointF fixed;
+    qreal maxW = 0;
+    qreal maxH = 0;
+
+    switch (h) {
+    case BottomRightHandle:
+        fixed = orig.topLeft();
+        maxW = bounds.right() - fixed.x();
+        maxH = bounds.bottom() - fixed.y();
+        break;
+    case BottomLeftHandle:
+        fixed = orig.topRight();
+        maxW = fixed.x() - bounds.left();
+        maxH = bounds.bottom() - fixed.y();
+        break;
+    case TopRightHandle:
+        fixed = orig.bottomLeft();
+        maxW = bounds.right() - fixed.x();
+        maxH = fixed.y() - bounds.top();
+        break;
+    case TopLeftHandle:
+        fixed = orig.bottomRight();
+        maxW = fixed.x() - bounds.left();
+        maxH = fixed.y() - bounds.top();
+        break;
+    case RightHandle:
+        fixed = QPointF(orig.left(), orig.center().y());
+        maxW = bounds.right() - fixed.x();
+        maxH = 2.0 * qMin(fixed.y() - bounds.top(), bounds.bottom() - fixed.y());
+        break;
+    case LeftHandle:
+        fixed = QPointF(orig.right(), orig.center().y());
+        maxW = fixed.x() - bounds.left();
+        maxH = 2.0 * qMin(fixed.y() - bounds.top(), bounds.bottom() - fixed.y());
+        break;
+    case BottomHandle:
+        fixed = QPointF(orig.center().x(), orig.top());
+        maxH = bounds.bottom() - fixed.y();
+        maxW = 2.0 * qMin(fixed.x() - bounds.left(), bounds.right() - fixed.x());
+        break;
+    case TopHandle:
+        fixed = QPointF(orig.center().x(), orig.bottom());
+        maxH = fixed.y() - bounds.top();
+        maxW = 2.0 * qMin(fixed.x() - bounds.left(), bounds.right() - fixed.x());
+        break;
+    default:
+        return clampFree(r);
+    }
+
+    maxW = qMax(maxW, minSz);
+    maxH = qMax(maxH, minSz);
+
+    qreal w = r.width();
+    qreal ht = r.height();
+    if (w > maxW) {
+        w = maxW;
+        ht = w / ar;
+    }
+    if (ht > maxH) {
+        ht = maxH;
+        w = ht * ar;
+    }
+    w = qMax(w, minSz);
+    ht = qMax(ht, minSz);
+
+    QRectF out;
+    switch (h) {
+    case BottomRightHandle:
+        out = QRectF(fixed.x(), fixed.y(), w, ht);
+        break;
+    case BottomLeftHandle:
+        out = QRectF(fixed.x() - w, fixed.y(), w, ht);
+        break;
+    case TopRightHandle:
+        out = QRectF(fixed.x(), fixed.y() - ht, w, ht);
+        break;
+    case TopLeftHandle:
+        out = QRectF(fixed.x() - w, fixed.y() - ht, w, ht);
+        break;
+    case RightHandle:
+        out = QRectF(fixed.x(), fixed.y() - ht / 2.0, w, ht);
+        break;
+    case LeftHandle:
+        out = QRectF(fixed.x() - w, fixed.y() - ht / 2.0, w, ht);
+        break;
+    case BottomHandle:
+        out = QRectF(fixed.x() - w / 2.0, fixed.y(), w, ht);
+        break;
+    case TopHandle:
+        out = QRectF(fixed.x() - w / 2.0, fixed.y() - ht, w, ht);
+        break;
+    default:
+        out = r;
+        break;
+    }
+
+    return out;
+}
+
+void MainWindow::applyCropConstraintToCurrent()
+{
+    if (!constrainCropToImage || !cropRectItem) {
+        return;
+    }
+
+    auto cropVisualsSceneRect = [this]() {
+        QRectF dirty = cropRectItem->sceneBoundingRect();
+        for (auto *hi : cropHandles) {
+            if (hi) {
+                dirty = dirty.united(hi->sceneBoundingRect());
+            }
+        }
+        return dirty;
+    };
+
+    QRectF dirty = cropVisualsSceneRect();
+    cropRectItem->setRect(constrainMovedCropRect(cropRectItem->rect()));
+    updateResizeHandles();
+    dirty = dirty.united(cropVisualsSceneRect());
+
+    const qreal pad = 32.0;
+    dirty.adjust(-pad, -pad, pad, pad);
+    scene->invalidate(dirty, QGraphicsScene::AllLayers);
+    scene->update(dirty);
+    if (view) {
+        view->resetCachedContent();
+        if (view->viewport()) {
+            view->viewport()->update();
+        }
+    }
+
+    if (cropPanel && cropPanel->isVisible()) {
+        updateCropPanelPosition();
+    }
+}
+
 void MainWindow::setBackgroundColor(Background bg)
 {
     currentBackground = bg;
@@ -1429,7 +1728,18 @@ void MainWindow::createCropPanel()
     cropButton->setCursor(Qt::PointingHandCursor);
     cropButton->setToolTip("Crop image to selection");
 
+    constrainCropButton = new QPushButton("▣", cropPanel);
+    constrainCropButton->setObjectName("cropConstrainBtn");
+    constrainCropButton->setCheckable(true);
+    constrainCropButton->setChecked(constrainCropToImage);
+    constrainCropButton->setFixedSize(20, 18);
+    constrainCropButton->setCursor(Qt::PointingHandCursor);
+    constrainCropButton->setToolTip(constrainCropToImage
+        ? "Crop is limited to the image (click to allow outside)"
+        : "Crop can extend outside the image (click to keep inside)");
+
     layout->addWidget(cancelButton);
+    layout->addWidget(constrainCropButton);
     layout->addWidget(cropButton);
 
     cropPanel->setStyleSheet(
@@ -1438,10 +1748,16 @@ void MainWindow::createCropPanel()
         "QPushButton:hover { background-color: #3a3a3a; }"
         "QPushButton#cropCancelBtn:hover { color: #ff8888; background-color: #4a2a2a; }"
         "QPushButton#cropApplyBtn:hover { color: #88ccff; background-color: #2a3a5a; }"
+        "QPushButton#cropConstrainBtn:checked { color: #88ccff; background-color: #2a3a5a; }"
     );
 
     connect(cancelButton, &QPushButton::clicked, this, &MainWindow::onCropPanelCancel);
     connect(cropButton, &QPushButton::clicked, this, &MainWindow::applyCrop);
+    connect(constrainCropButton, &QPushButton::toggled, this, [this](bool on) {
+        if (constrainCropAction && constrainCropAction->isChecked() != on) {
+            constrainCropAction->setChecked(on);
+        }
+    });
 
     cropPanel->hide();
 }
@@ -1474,7 +1790,7 @@ void MainWindow::updateCropPanelPosition()
 
     cropPanel->adjustSize();
     QSize ps = cropPanel->sizeHint();
-    if (ps.width() <= 0) ps = QSize(70, 22);
+    if (ps.width() <= 0) ps = QSize(94, 22);
 
     const int inset = 6;
     int x = bottomCenterView.x() - ps.width() / 2;
@@ -1572,6 +1888,9 @@ void MainWindow::showContextMenu(const QPoint &globalPos)
                 startCropWithRatio(ratio);
             });
         }
+
+        cropMenu->addSeparator();
+        cropMenu->addAction(constrainCropAction);
     }
 
     if (hasImage && !isAnimated) {
@@ -2097,7 +2416,7 @@ void MainWindow::showAbout()
     title->setStyleSheet("font-size: 22px; font-weight: bold;");
     title->setAlignment(Qt::AlignCenter);
 
-    auto *version = new QLabel("v 1.0");
+    auto *version = new QLabel("v 1.1");
     version->setStyleSheet("font-size: 16px;");
     version->setAlignment(Qt::AlignCenter);
 
