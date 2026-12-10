@@ -1,4 +1,4 @@
-# Simple Viewer (v1.1)
+# Simple Viewer (v1.2)
 
 **A lightweight, modern, and distraction-free image viewer with super easy crop, and other edit features.**
 
@@ -11,9 +11,9 @@
 ## ✨ Features
 
 - **Distraction-Free UI** - No menu bar; everything via right-click context menu, floating nav buttons, keyboard shortcuts, and mouse gestures
-- **Powerful Crop Tool** - Right-click + drag with live rubber band; 8 aspect ratio presets (Free, 1:1, 3:2, 4:3, 16:9, etc.); draggable handles and floating apply/cancel panel
-- **Transforms** - Rotate left/right, horizontal mirror, vertical flip, and resize - all non-destructive until you save
-- **Zoom, Pan & Fit** - Wheel or Ctrl++ / Ctrl+- zoom (cursor-centered), click+drag pan, F to fit, toggleable auto-resize
+- **Powerful Crop Tool** - `C` or right-click + drag; aspect presets (Free, 1:1, 3:2, 4:3, 16:9, etc.); centered toolbar with grab bar to move the crop
+- **Transforms** - Rotate left/right, mirror (`Ctrl+H`), flip (`Ctrl+V`), resize (`Ctrl+E`) - non-destructive until you save
+- **Zoom, Pan & Fit** - Wheel or Ctrl++ / Ctrl+- zoom (cursor-centered), click+drag pan, F to fit; Auto Resize / crop lock / background color are remembered
 - **Animation Support** - Play/pause animated GIFs and other formats with Space or P key
 - **Built-in File Tools** - Save, copy image to clipboard, Copy To / Move To / Rename / Delete files without leaving the app
 - **Broad Format Support** - PNG, JPEG, GIF, WebP, HEIC/HEIF, TIFF, BMP, SVG, ICO, TGA, and more
@@ -40,7 +40,7 @@ sudo dpkg -i simple-viewer_*.deb
 sudo apt install -f
 
 # Update
-wget https://github.com/ethan-mccall/simple-viewer/releases/latest/download/simple-viewer_1.1_amd64.deb
+wget https://github.com/ethan-mccall/simple-viewer/releases/latest/download/simple-viewer_1.2_amd64.deb
 sudo dpkg -i simple-viewer_*.deb
 sudo apt install -f
 

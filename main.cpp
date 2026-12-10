@@ -16,6 +16,9 @@ int main(int argc, char *argv[])
 {
     QApplication a(argc, argv);
 
+    a.setOrganizationName("EthanMcCall");
+    a.setApplicationName("SimpleViewer");
+    a.setApplicationVersion("1.2");
     a.setWindowIcon(QIcon(":/icons/icon.ico"));
 
     qputenv("QT_LOGGING_RULES", "qt.gui.imageio=false;qt.imageio=false");

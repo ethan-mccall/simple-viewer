@@ -151,6 +151,7 @@ private:
     Qt::CursorShape defaultCursorShape = Qt::ArrowCursor;
 
     QWidget *cropPanel = nullptr;
+    QWidget *cropMoveHandle = nullptr;
     QPushButton *cancelButton = nullptr;
     QPushButton *cropButton = nullptr;
     QPushButton *constrainCropButton = nullptr;
@@ -189,6 +190,8 @@ private:
     void applyCropConstraintToCurrent();
 
     void setBackgroundColor(Background bg);
+    void loadSettings();
+    void saveSettings() const;
 
     void prepareForNewImage();
     void cleanupMovie();
@@ -222,6 +225,7 @@ private:
     QAction *mirrorAction = nullptr;
     QAction *flipAction = nullptr;
     QAction *resizeAction = nullptr;
+    QAction *freeCropAction = nullptr;
 
     void showContextMenu(const QPoint &globalPos);
 

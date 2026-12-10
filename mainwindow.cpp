@@ -61,6 +61,7 @@
 #include <QLineEdit>
 #include <QDesktopServices>
 #include <QUrl>
+#include <QSettings>
 
 MainWindow::MainWindow(const QString &fileToOpen, QWidget *parent)
     : QMainWindow(parent)
@@ -216,6 +217,7 @@ MainWindow::MainWindow(const QString &fileToOpen, QWidget *parent)
     addAction(autoResizeAction);
 
     connect(autoResizeAction, &QAction::toggled, this, [this](bool checked) {
+        saveSettings();
         if (checked && pixmapItem()) {
             fitImageToWindow();
         }
@@ -317,22 +319,38 @@ MainWindow::MainWindow(const QString &fileToOpen, QWidget *parent)
         if (on) {
             applyCropConstraintToCurrent();
         }
+        saveSettings();
     });
     addAction(constrainCropAction);
+
+    freeCropAction = new QAction("Free", this);
+    freeCropAction->setShortcut(Qt::Key_C);
+    freeCropAction->setToolTip("Start a free crop selection");
+    connect(freeCropAction, &QAction::triggered, this, [this]() {
+        if (pixmapItem() && !isAnimated) {
+            startCropWithRatio(0.0);
+        }
+    });
+    addAction(freeCropAction);
 
     mirrorAction = new QAction("Mirror", this);
     mirrorAction->setShortcut(Qt::CTRL | Qt::Key_H);
     mirrorAction->setIcon(QIcon::fromTheme("object-flip-horizontal"));
+    mirrorAction->setToolTip("Flip image horizontally");
     connect(mirrorAction, &QAction::triggered, this, &MainWindow::mirrorImage);
     addAction(mirrorAction);
 
     flipAction = new QAction("Flip", this);
+    flipAction->setShortcut(Qt::CTRL | Qt::Key_V);
     flipAction->setIcon(QIcon::fromTheme("object-flip-vertical"));
+    flipAction->setToolTip("Flip image vertically");
     connect(flipAction, &QAction::triggered, this, &MainWindow::flipImage);
     addAction(flipAction);
 
     resizeAction = new QAction("Resize...", this);
+    resizeAction->setShortcut(Qt::CTRL | Qt::Key_E);
     resizeAction->setIcon(QIcon::fromTheme("transform-scale"));
+    resizeAction->setToolTip("Resize image");
     connect(resizeAction, &QAction::triggered, this, &MainWindow::resizeImage);
     addAction(resizeAction);
 
@@ -357,6 +375,7 @@ MainWindow::MainWindow(const QString &fileToOpen, QWidget *parent)
 
     menuBar()->hide();
 
+    loadSettings();
     updateNavigationState();
 
     if (!fileToOpen.isEmpty()) {
@@ -445,21 +464,29 @@ void MainWindow::loadImage(const QString &filePath)
 
         updateSceneRectAroundItem(item);
 
-        pendingInitialFit = true;
+    pendingInitialFit = true;
 
-        if (view->viewport()->width() > 50 && view->viewport()->height() > 50) {
+    if (view->viewport()->width() > 50 && view->viewport()->height() > 50) {
+        fitImageToWindow();
+        pendingInitialFit = false;
+    }
+
+    QTimer::singleShot(0, this, [this]() {
+        if (!pixmapItem()) return;
+        if (pendingInitialFit || (autoResizeAction && autoResizeAction->isChecked())) {
             fitImageToWindow();
             pendingInitialFit = false;
         }
+    });
 
-        setWindowTitle(QString("Simple Viewer - %1").arg(QFileInfo(filePath).fileName()));
+    setWindowTitle(QString("Simple Viewer - %1").arg(QFileInfo(filePath).fileName()));
 
-        updateFolderImages(filePath);
+    updateFolderImages(filePath);
 
-        connect(currentMovie, &QMovie::frameChanged, this, &MainWindow::onMovieFrameChanged);
-        currentMovie->start();
-        return;
-    }
+    connect(currentMovie, &QMovie::frameChanged, this, &MainWindow::onMovieFrameChanged);
+    currentMovie->start();
+    return;
+}
 
     QImage image;
     if (reader.format() == "ico") {
@@ -516,6 +543,14 @@ void MainWindow::loadImage(const QString &filePath)
         pendingInitialFit = false;
     }
 
+    QTimer::singleShot(0, this, [this]() {
+        if (!pixmapItem()) return;
+        if (pendingInitialFit || (autoResizeAction && autoResizeAction->isChecked())) {
+            fitImageToWindow();
+            pendingInitialFit = false;
+        }
+    });
+
     setWindowTitle(QString("Simple Viewer - %1").arg(QFileInfo(filePath).fileName()));
 
     updateFolderImages(filePath);
@@ -524,16 +559,24 @@ void MainWindow::loadImage(const QString &filePath)
 void MainWindow::fitImageToWindow()
 {
     QGraphicsPixmapItem *item = pixmapItem();
-    if (!item) return;
-    view->fitInView(item, Qt::KeepAspectRatio);
-    QPointF itemCenter = item->pos() + QPointF(item->pixmap().width() / 2.0, item->pixmap().height() / 2.0);
-    view->centerOn(itemCenter);
+    if (!item || !view || !view->viewport()) return;
+
+    if (view->viewport()->width() < 10 || view->viewport()->height() < 10) {
+        pendingInitialFit = true;
+        return;
+    }
+
+    const QRectF br = item->sceneBoundingRect();
+    if (!br.isValid() || br.isEmpty()) return;
+
+    scene->setSceneRect(br);
+    view->resetTransform();
+    view->fitInView(br, Qt::KeepAspectRatio);
+    view->centerOn(br.center());
 
     updateSceneRectAroundItem(item);
 
-    if (view && view->viewport()) {
-        m_lastFittedViewSize = view->viewport()->size();
-    }
+    m_lastFittedViewSize = view->viewport()->size();
 
     if (cropPanel && cropPanel->isVisible()) {
         updateCropPanelPosition();
@@ -548,15 +591,10 @@ void MainWindow::mousePressEvent(QMouseEvent *event)
             QPoint local = viewportLocalPos(event);
             QPointF sp = view->mapToScene(local);
             Handle hitHandle = NoHandle;
-            QGraphicsItem* hitItem = nullptr;
             auto hits = scene->items(sp, Qt::IntersectsItemShape, Qt::DescendingOrder);
             for (auto* it : hits) {
                 if (handleForItem.contains(it)) {
                     hitHandle = handleForItem.value(it);
-                    hitItem = it;
-                    break;
-                } else if (it == cropRectItem) {
-                    hitItem = it;
                     break;
                 }
             }
@@ -565,12 +603,6 @@ void MainWindow::mousePressEvent(QMouseEvent *event)
                 originalRect = cropRectItem->rect();
                 dragStartPos = sp;
                 setCursorForHandle(activeHandle);
-                startedEdit = true;
-            } else if (hitItem == cropRectItem) {
-                isMovingRect = true;
-                originalRect = cropRectItem->rect();
-                dragStartPos = sp;
-                view->viewport()->setCursor(Qt::SizeAllCursor);
                 startedEdit = true;
             }
         }
@@ -672,13 +704,6 @@ void MainWindow::mouseMoveEvent(QMouseEvent *event)
         }
         if (h != NoHandle) {
             setCursorForHandle(h);
-        } else if (cropRectItem) {
-            QPointF localInItem = cropRectItem->mapFromScene(sp);
-            if (cropRectItem->rect().contains(localInItem)) {
-                view->viewport()->setCursor(Qt::SizeAllCursor);
-            } else {
-                view->viewport()->setCursor(defaultCursorShape);
-            }
         } else {
             view->viewport()->setCursor(defaultCursorShape);
         }
@@ -786,6 +811,43 @@ void MainWindow::resizeEvent(QResizeEvent *event)
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *event)
 {
+    if (obj == cropMoveHandle && cropRectItem) {
+        if (event->type() == QEvent::MouseButtonPress) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton) {
+                isMovingRect = true;
+                originalRect = cropRectItem->rect();
+                const QPoint viewLocal = view->mapFromGlobal(me->globalPosition().toPoint());
+                const QPoint viewportLocal = view->viewport()->mapFrom(view, viewLocal);
+                dragStartPos = view->mapToScene(viewportLocal);
+                cropMoveHandle->grabMouse();
+                cropMoveHandle->setCursor(Qt::SizeAllCursor);
+                return true;
+            }
+        } else if (event->type() == QEvent::MouseMove && isMovingRect) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            const QPoint viewLocal = view->mapFromGlobal(me->globalPosition().toPoint());
+            const QPoint viewportLocal = view->viewport()->mapFrom(view, viewLocal);
+            const QPointF currScene = view->mapToScene(viewportLocal);
+            QRectF newR = originalRect.translated(currScene - dragStartPos);
+            if (constrainCropToImage) {
+                newR = constrainMovedCropRect(newR);
+            }
+            cropRectItem->setRect(newR);
+            updateResizeHandles();
+            updateCropPanelPosition();
+            return true;
+        } else if (event->type() == QEvent::MouseButtonRelease && isMovingRect) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton) {
+                isMovingRect = false;
+                cropMoveHandle->releaseMouse();
+                cropMoveHandle->setCursor(Qt::SizeAllCursor);
+                return true;
+            }
+        }
+    }
+
     if (obj == view->viewport()) {
         if (event->type() == QEvent::Resize) {
             if (pendingInitialFit && view->viewport()->width() > 50) {
@@ -1692,6 +1754,47 @@ void MainWindow::setBackgroundColor(Background bg)
     }
 }
 
+void MainWindow::loadSettings()
+{
+    QSettings settings;
+    const bool autoResize = settings.value(QStringLiteral("autoResize"), true).toBool();
+    const bool constrain = settings.value(QStringLiteral("constrainCropToImage"), true).toBool();
+    const int bg = settings.value(QStringLiteral("background"),
+                                  static_cast<int>(Background::Grey)).toInt();
+
+    if (autoResizeAction) {
+        const QSignalBlocker blocker(autoResizeAction);
+        autoResizeAction->setChecked(autoResize);
+    }
+
+    constrainCropToImage = constrain;
+    if (constrainCropAction) {
+        const QSignalBlocker blocker(constrainCropAction);
+        constrainCropAction->setChecked(constrain);
+    }
+    if (constrainCropButton) {
+        const QSignalBlocker blocker(constrainCropButton);
+        constrainCropButton->setChecked(constrain);
+        constrainCropButton->setToolTip(constrain
+            ? "Crop is limited to the image (click to allow outside)"
+            : "Crop can extend outside the image (click to keep inside)");
+    }
+
+    if (bg >= static_cast<int>(Background::Grey) && bg <= static_cast<int>(Background::White)) {
+        setBackgroundColor(static_cast<Background>(bg));
+    }
+}
+
+void MainWindow::saveSettings() const
+{
+    QSettings settings;
+    if (autoResizeAction) {
+        settings.setValue(QStringLiteral("autoResize"), autoResizeAction->isChecked());
+    }
+    settings.setValue(QStringLiteral("constrainCropToImage"), constrainCropToImage);
+    settings.setValue(QStringLiteral("background"), static_cast<int>(currentBackground));
+}
+
 void MainWindow::clearCropSelection()
 {
     activeHandle = NoHandle;
@@ -1710,45 +1813,105 @@ void MainWindow::createCropPanel()
     if (cropPanel) return;
 
     cropPanel = new QWidget(view);
+    cropPanel->setObjectName("cropPanelRoot");
     cropPanel->setContentsMargins(0, 0, 0, 0);
 
-    auto *layout = new QHBoxLayout(cropPanel);
-    layout->setContentsMargins(4, 2, 4, 2);
-    layout->setSpacing(3);
+    auto *outer = new QVBoxLayout(cropPanel);
+    outer->setContentsMargins(3, 3, 3, 3);
+    outer->setSpacing(3);
 
-    cancelButton = new QPushButton("✕", cropPanel);
-    cancelButton->setObjectName("cropCancelBtn");
-    cancelButton->setFixedSize(20, 18);
-    cancelButton->setCursor(Qt::PointingHandCursor);
-    cancelButton->setToolTip("Cancel");
+    cropMoveHandle = new QWidget(cropPanel);
+    cropMoveHandle->setObjectName("cropMoveHandle");
+    cropMoveHandle->setFixedHeight(8);
+    cropMoveHandle->setMinimumWidth(34);
+    cropMoveHandle->setCursor(Qt::SizeAllCursor);
+    cropMoveHandle->setToolTip("Drag to move crop");
+    cropMoveHandle->installEventFilter(this);
+
+    auto *buttonRow = new QHBoxLayout();
+    buttonRow->setContentsMargins(0, 0, 0, 0);
+    buttonRow->setSpacing(3);
 
     cropButton = new QPushButton("Crop", cropPanel);
     cropButton->setObjectName("cropApplyBtn");
-    cropButton->setFixedSize(42, 18);
+    cropButton->setFixedSize(46, 22);
     cropButton->setCursor(Qt::PointingHandCursor);
     cropButton->setToolTip("Crop image to selection");
 
-    constrainCropButton = new QPushButton("▣", cropPanel);
+    constrainCropButton = new QPushButton(QString::fromUtf8("▣"), cropPanel);
     constrainCropButton->setObjectName("cropConstrainBtn");
     constrainCropButton->setCheckable(true);
     constrainCropButton->setChecked(constrainCropToImage);
-    constrainCropButton->setFixedSize(20, 18);
+    constrainCropButton->setFixedSize(24, 22);
     constrainCropButton->setCursor(Qt::PointingHandCursor);
     constrainCropButton->setToolTip(constrainCropToImage
         ? "Crop is limited to the image (click to allow outside)"
         : "Crop can extend outside the image (click to keep inside)");
 
-    layout->addWidget(cancelButton);
-    layout->addWidget(constrainCropButton);
-    layout->addWidget(cropButton);
+    cancelButton = new QPushButton("✕", cropPanel);
+    cancelButton->setObjectName("cropCancelBtn");
+    cancelButton->setFixedSize(24, 22);
+    cancelButton->setCursor(Qt::PointingHandCursor);
+    cancelButton->setToolTip("Cancel");
+
+    buttonRow->addWidget(cropButton);
+    buttonRow->addWidget(constrainCropButton);
+    buttonRow->addWidget(cancelButton);
+
+    outer->addWidget(cropMoveHandle, 0, Qt::AlignHCenter);
+    outer->addLayout(buttonRow);
 
     cropPanel->setStyleSheet(
-        "QWidget { background-color: #2a2a2a; border: 1px solid #555; border-radius: 3px; }"
-        "QPushButton { color: #ddd; background: transparent; border: none; font-size: 11px; padding: 0px; }"
-        "QPushButton:hover { background-color: #3a3a3a; }"
-        "QPushButton#cropCancelBtn:hover { color: #ff8888; background-color: #4a2a2a; }"
-        "QPushButton#cropApplyBtn:hover { color: #88ccff; background-color: #2a3a5a; }"
-        "QPushButton#cropConstrainBtn:checked { color: #88ccff; background-color: #2a3a5a; }"
+        "QWidget#cropPanelRoot {"
+        "  background-color: #2a2a2a;"
+        "  border: 1px solid #555;"
+        "  border-radius: 5px;"
+        "}"
+        "QWidget#cropMoveHandle {"
+        "  background-color: #555;"
+        "  border: none;"
+        "  border-radius: 4px;"
+        "}"
+        "QWidget#cropMoveHandle:hover { background-color: #88ccff; }"
+        "QPushButton {"
+        "  color: #eee;"
+        "  background-color: #3a3a3a;"
+        "  border: 1px solid #666;"
+        "  border-radius: 4px;"
+        "  font-size: 11px;"
+        "  padding: 0px;"
+        "  margin: 0px;"
+        "}"
+        "QPushButton:hover {"
+        "  background-color: #4a4a4a;"
+        "  border-color: #888;"
+        "}"
+        "QPushButton:pressed {"
+        "  background-color: #2f2f2f;"
+        "  border-color: #555;"
+        "}"
+        "QPushButton#cropApplyBtn:hover {"
+        "  color: #b8deff;"
+        "  background-color: #2a3a5a;"
+        "  border-color: #6a9fd0;"
+        "}"
+        "QPushButton#cropCancelBtn:hover {"
+        "  color: #ffb0b0;"
+        "  background-color: #4a2a2a;"
+        "  border-color: #c07070;"
+        "}"
+        "QPushButton#cropConstrainBtn {"
+        "  padding-bottom: 2px;"
+        "  font-size: 12px;"
+        "}"
+        "QPushButton#cropConstrainBtn:checked {"
+        "  color: #b8deff;"
+        "  background-color: #2a3a5a;"
+        "  border-color: #6a9fd0;"
+        "}"
+        "QPushButton#cropConstrainBtn:!checked {"
+        "  color: #bbb;"
+        "}"
     );
 
     connect(cancelButton, &QPushButton::clicked, this, &MainWindow::onCropPanelCancel);
@@ -1784,30 +1947,16 @@ void MainWindow::updateCropPanelPosition()
     if (!cropRectItem || !cropPanel || !cropPanel->isVisible()) return;
 
     QRectF r = cropRectItem->rect();
-    QPointF bottomCenterScene(r.center().x(), r.bottom());
-
-    QPoint bottomCenterView = view->mapFromScene(bottomCenterScene);
+    QPoint centerView = view->mapFromScene(r.center());
 
     cropPanel->adjustSize();
     QSize ps = cropPanel->sizeHint();
-    if (ps.width() <= 0) ps = QSize(94, 22);
-
-    const int inset = 6;
-    int x = bottomCenterView.x() - ps.width() / 2;
-    int y = bottomCenterView.y() - ps.height() - inset;
-
-    QPoint rectLeftView = view->mapFromScene(QPointF(r.left(), r.bottom()));
-    QPoint rectRightView = view->mapFromScene(QPointF(r.right(), r.bottom()));
-    int minX = rectLeftView.x() + 2;
-    int maxX = rectRightView.x() - ps.width() - 2;
-    if (minX > maxX) {
-        x = rectLeftView.x() + (rectRightView.x() - rectLeftView.x() - ps.width()) / 2;
-    } else {
-        x = qBound(minX, x, maxX);
+    if (ps.width() <= 0 || ps.height() <= 0) {
+        ps = QSize(94, 36);
     }
 
-    QPoint rectTopView = view->mapFromScene(QPointF(r.left(), r.top()));
-    y = qMax(y, rectTopView.y() + 2);
+    int x = centerView.x() - ps.width() / 2;
+    int y = centerView.y() - ps.height() / 2;
 
     x = qBound(0, x, view->width() - ps.width());
     y = qBound(0, y, view->height() - ps.height());
@@ -1868,8 +2017,11 @@ void MainWindow::showContextMenu(const QPoint &globalPos)
             QString label;
             qreal ratio;
         };
+        freeCropAction->setCheckable(true);
+        freeCropAction->setChecked(cropAspectRatio == 0.0);
+        cropMenu->addAction(freeCropAction);
+
         const QList<AspectPreset> presets = {
-            {"Free",          0.0},
             {"1:1 Square",    1.0},
             {"3:2",           3.0/2.0},
             {"2:3",           2.0/3.0},
@@ -1882,8 +2034,7 @@ void MainWindow::showContextMenu(const QPoint &globalPos)
         for (const AspectPreset& p : presets) {
             QAction* act = cropMenu->addAction(p.label);
             act->setCheckable(true);
-            act->setChecked(qFuzzyCompare(cropAspectRatio, p.ratio) ||
-                            (cropAspectRatio == 0.0 && p.ratio == 0.0));
+            act->setChecked(qFuzzyCompare(cropAspectRatio, p.ratio));
             connect(act, &QAction::triggered, this, [this, ratio = p.ratio]() {
                 startCropWithRatio(ratio);
             });
@@ -1923,6 +2074,7 @@ void MainWindow::showContextMenu(const QPoint &globalPos)
         act->setChecked(currentBackground == p.bg);
         connect(act, &QAction::triggered, this, [this, b = p.bg]() {
             setBackgroundColor(b);
+            saveSettings();
         });
     }
 
@@ -2416,7 +2568,7 @@ void MainWindow::showAbout()
     title->setStyleSheet("font-size: 22px; font-weight: bold;");
     title->setAlignment(Qt::AlignCenter);
 
-    auto *version = new QLabel("v 1.1");
+    auto *version = new QLabel(QString("v %1").arg(QCoreApplication::applicationVersion()));
     version->setStyleSheet("font-size: 16px;");
     version->setAlignment(Qt::AlignCenter);
 
@@ -2717,6 +2869,10 @@ void MainWindow::prepareForNewImage()
     m_lastAutoResizeViewSize = QSize();
     welcomeItem = nullptr;
 
+    if (view) {
+        view->resetTransform();
+    }
+
     updateNavigationState();
 }
 
@@ -2795,6 +2951,8 @@ void MainWindow::updateNavigationState()
     bool hasImg = p != nullptr;
     bool hasF = !currentFilePath.isEmpty() && QFile::exists(currentFilePath);
 
+    const bool canEditStill = hasImg && !isAnimated;
+
     if (fitAction) fitAction->setEnabled(hasImg);
     if (zoomInAction) zoomInAction->setEnabled(hasImg);
     if (zoomOutAction) zoomOutAction->setEnabled(hasImg);
@@ -2808,6 +2966,12 @@ void MainWindow::updateNavigationState()
     if (propertiesAction) propertiesAction->setEnabled(hasImg);
     if (aboutAction) aboutAction->setEnabled(true);
     if (animationToggleAction) animationToggleAction->setEnabled(isAnimated && currentMovie != nullptr);
+    if (freeCropAction) freeCropAction->setEnabled(canEditStill);
+    if (mirrorAction) mirrorAction->setEnabled(canEditStill);
+    if (flipAction) flipAction->setEnabled(canEditStill);
+    if (resizeAction) resizeAction->setEnabled(canEditStill);
+    if (rotateLeftAction) rotateLeftAction->setEnabled(canEditStill);
+    if (rotateRightAction) rotateRightAction->setEnabled(canEditStill);
 
     positionFloatingButtons();
 }
